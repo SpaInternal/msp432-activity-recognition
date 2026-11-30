@@ -1,4 +1,4 @@
-"""Prepare phone motion data for activity recognition."""
+"""Train and evaluate a six-activity classifier on the PC."""
 
 import io
 import math
@@ -7,6 +7,9 @@ import zipfile
 from pathlib import Path
 
 import numpy as np
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import accuracy_score
+from sklearn.model_selection import GroupKFold
 
 ROOT = Path(__file__).resolve().parents[1]
 URL = (
@@ -57,11 +60,44 @@ def extract_features(windows):
     return features
 
 
+def normalize(features, center, divisor):
+    # C signed division truncates toward zero.
+    return np.trunc((features - center) / divisor).clip(-32768, 32767).astype(np.int16)
+
+
+def fit(features, labels):
+    center = np.rint(features.mean(axis=0)).astype(np.int32)
+    # Aim for a standard deviation near 1024 counts without clipping training values.
+    scale = np.maximum(features.std(axis=0) / 1024, np.abs(features - center).max(axis=0) / 32767)
+    divisor = (2 ** np.ceil(np.log2(np.maximum(scale, 1)))).astype(np.int32)
+    x = normalize(features, center, divisor)
+    model = LogisticRegression(max_iter=1000).fit(x / 1024, labels)
+    weights = (model.coef_ / 1024).astype(np.float32)
+    bias = model.intercept_.astype(np.float32)
+    return center, divisor, weights, bias
+
+
+def validate(features, labels, subjects):
+    predictions = np.empty_like(labels)
+    for train, valid in GroupKFold(n_splits=3).split(features, labels, subjects):
+        center, divisor, weights, bias = fit(features[train], labels[train])
+        x = normalize(features[valid], center, divisor)
+        predictions[valid] = (x @ weights.T + bias).argmax(axis=1) + 1
+    print(f"Training subjects, 3-fold grouped accuracy: {accuracy_score(labels, predictions):.2%}")
+
+
 def main():
     with dataset() as archive:
-        for split in ("train", "test"):
-            windows, _, _ = load_split(archive, split)
-            print(f"{split} features: {extract_features(windows).shape}")
+        train, y, people = load_split(archive, "train")
+        features = extract_features(train)
+        validate(features, y, people)
+        center, divisor, weights, bias = fit(features, y)
+        test, labels, subjects = load_split(archive, "test")
+    if not set(people).isdisjoint(subjects):
+        raise ValueError("Training and test subjects overlap")
+    x = normalize(extract_features(test), center, divisor)
+    predictions = (x @ weights.T + bias).argmax(axis=1) + 1
+    print(f"Test accuracy: {accuracy_score(labels, predictions):.2%}")
 
 
 if __name__ == "__main__":
