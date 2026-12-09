@@ -1,14 +1,16 @@
-"""Train and evaluate a six-activity classifier on the PC."""
+"""Compare floating-point and 8-bit activity classifiers on the PC."""
 
+import csv
 import io
 import math
 import urllib.request
 import zipfile
 from pathlib import Path
 
+import matplotlib.pyplot as plt
 import numpy as np
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import accuracy_score
+from sklearn.metrics import ConfusionMatrixDisplay, accuracy_score, f1_score
 from sklearn.model_selection import GroupKFold
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,6 +18,8 @@ URL = (
     "https://archive.ics.uci.edu/static/public/240/human+activity+recognition+using+smartphones.zip"
 )
 DATA = ROOT / "data/uci-har.zip"
+RESULTS = ROOT / "results"
+ACTIVITIES = ("Walking", "Upstairs", "Downstairs", "Sitting", "Standing", "Lying")
 
 
 def dataset():
@@ -86,18 +90,76 @@ def validate(features, labels, subjects):
     print(f"Training subjects, 3-fold grouped accuracy: {accuracy_score(labels, predictions):.2%}")
 
 
+def quantize(weights, bias):
+    # One scale keeps class scores comparable. Bias uses the same units as the dot product.
+    scale = float(np.abs(weights).max()) / 127
+    w8 = np.rint(weights.astype(np.float64) / scale).astype(np.int8)
+    b32 = np.rint(bias.astype(np.float64) / scale)
+    bound = np.abs(b32) + 32768 * np.abs(w8.astype(np.int64)).sum(axis=1)
+    if np.any(bound > np.iinfo(np.int32).max):
+        raise OverflowError("Quantized score may exceed int32")
+    return w8, b32.astype(np.int32)
+
+
+def predict(mode, x, model, labels):
+    weights, bias = model
+    inputs = x.astype(np.int64 if mode == "int8" else np.float32)
+    predictions = (inputs @ weights.T + bias).argmax(axis=1) + 1
+    accuracy = accuracy_score(labels, predictions)
+    macro_f1 = f1_score(labels, predictions, average="macro")
+    print(f"{mode}: {accuracy:.2%} accuracy, {macro_f1:.4f} macro F1")
+    return predictions
+
+
+@plt.style.context({"font.family": "STIXGeneral", "font.size": 10})
+def save_results(subjects, labels, fp, q):
+    RESULTS.mkdir(exist_ok=True)
+    with (RESULTS / "predictions.csv").open("w", newline="") as file:
+        writer = csv.writer(file, lineterminator="\n")
+        writer.writerow(["subject", "activity", "float32", "int8"])
+        writer.writerows(zip(subjects, labels, fp, q))
+    changed = fp != q
+    fixed = np.count_nonzero(changed & (q == labels))
+    lost = np.count_nonzero(changed & (fp == labels))
+    print(
+        f"Quantization changed {changed.sum()} of {len(labels)} labels: {fixed} fixed, {lost} lost"
+    )
+    fig, ax = plt.subplots(figsize=(5.4, 4.25), layout="constrained")
+    ConfusionMatrixDisplay.from_predictions(
+        labels,
+        q,
+        display_labels=ACTIVITIES,
+        cmap="Blues",
+        colorbar=False,
+        values_format="d",
+        xticks_rotation=35,
+        ax=ax,
+    )
+    ax.set(
+        title="Activity recognition with 8-bit weights",
+        xlabel="Predicted activity",
+        ylabel="Recorded activity",
+    )
+    fig.savefig(RESULTS / "confusion.png", dpi=300)
+    plt.close(fig)
+
+
 def main():
     with dataset() as archive:
         train, y, people = load_split(archive, "train")
         features = extract_features(train)
         validate(features, y, people)
         center, divisor, weights, bias = fit(features, y)
+        floating = weights, bias
+        integer = quantize(weights, bias)
+
         test, labels, subjects = load_split(archive, "test")
     if not set(people).isdisjoint(subjects):
         raise ValueError("Training and test subjects overlap")
     x = normalize(extract_features(test), center, divisor)
-    predictions = (x @ weights.T + bias).argmax(axis=1) + 1
-    print(f"Test accuracy: {accuracy_score(labels, predictions):.2%}")
+    fp = predict("float32", x, floating, labels)
+    q = predict("int8", x, integer, labels)
+    save_results(subjects, labels, fp, q)
 
 
 if __name__ == "__main__":
